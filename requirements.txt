@@ -1,0 +1,4 @@
+customtkinter>=5.2
+psutil>=5.9
+wmi>=1.5
+pywin32>=306
