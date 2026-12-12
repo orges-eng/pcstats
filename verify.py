@@ -78,6 +78,8 @@ def run_gui_checks():
     tick = samples[len(samples) // 2]
     check("PERF: steady tick median < 150ms", tick < 0.15, f"{tick*1000:.0f} ms")
     check("PERF: startup->data < 8s", startup < 8, f"{startup:.1f}s")
+    check("PERF: tick interval >= 2000ms (low CPU guard)", pcstats.UPDATE_MS >= 2000,
+          f"{pcstats.UPDATE_MS}ms")
 
     for name in pcstats.THEMES:
         app._set_theme(name); app.update_idletasks()

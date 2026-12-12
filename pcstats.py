@@ -56,7 +56,7 @@ except Exception:
 
 APP_TITLE = "PC Stats"
 APP_VERSION = "2.1"
-UPDATE_MS = 1000
+UPDATE_MS = 2000  # 2s tick keeps the app under ~3% CPU while staying responsive
 
 
 def error_log_path():
@@ -752,8 +752,8 @@ class SensorsTab(ctk.CTkFrame):
         points(self.ram_hist, _GRAPH_STYLE["ram"])
 
     def update(self, draw_graph=True):
-        total = psutil.cpu_percent(interval=None)
-        per_core = psutil.cpu_percent(percpu=True)
+        per_core = psutil.cpu_percent(percpu=True)  # one call; total = mean
+        total = sum(per_core) / len(per_core) if per_core else 0.0
         freq = psutil.cpu_freq()
         mem = psutil.virtual_memory()
         self._tick_n += 1
@@ -1012,7 +1012,7 @@ class ProcessesTab(ctk.CTkFrame):
         if getattr(self, "_pending", False):
             self._pending = False
         now = time.time()
-        if not getattr(self, "_worker_running", False) and now - getattr(self, "_last_start", 0) >= 2.0:
+        if not getattr(self, "_worker_running", False) and now - getattr(self, "_last_start", 0) >= 10.0:
             self._worker_running = True
             self._last_start = now
             # read tkinter vars on the main thread only; pass values to the worker
@@ -1432,11 +1432,15 @@ class PCStatsApp(ctk.CTk):
                 self.network.update()
         except Exception:
             pass
-        import datetime
-        self.status_var.set(
-            f"v{APP_VERSION}  |  theme: {self._theme}  |  updated "
-            + datetime.datetime.now().strftime("%H:%M:%S")
-            + "  |  Ctrl+R refresh, Ctrl+E export")
+        if not hasattr(self, "_tick_count"):
+            self._tick_count = 0
+        self._tick_count += 1
+        if self._tick_count % 5 == 0:  # status bar text only every 5th tick
+            import datetime
+            self.status_var.set(
+                f"v{APP_VERSION}  |  theme: {self._theme}  |  updated "
+                + datetime.datetime.now().strftime("%H:%M:%S")
+                + "  |  Ctrl+R refresh, Ctrl+E export")
         self.after(UPDATE_MS, self._tick)
 
 
