@@ -50,7 +50,7 @@ def run_gui_checks():
     loaded = False
     while time.time() - t0 < 20:
         app.update(); time.sleep(0.05)
-        if app._data.get("cpu") and app._data["cpu"][0][0] == "Name":
+        if app._data.get("cpu") and any(k == "Name" for k, _ in app._data["cpu"]):
             loaded = True
             break
     startup = time.time() - t0
@@ -65,7 +65,8 @@ def run_gui_checks():
     check("LIVE: per-core bars + graph", len(s.core_bars) >= 1
           and len(s.graph_canvas.find_all()) >= 5)
     check("LIVE: network rates", "up" in n.rate_var.get() and n.per_nic_var.get() != "-")
-    check("LIVE: process list control", p.rows[0][1].cget("text") is not None)
+    check("LIVE: process table control",
+          p.tree.winfo_exists() and list(p.tree["columns"]) == ["pid", "name", "cpu", "ram"])
 
     # median of several pure update ticks (no layout) - robust to system noise
     samples = []

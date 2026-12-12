@@ -11,7 +11,7 @@ import threading
 import time
 from collections import deque
 import tkinter as tk
-from tkinter import filedialog, messagebox
+from tkinter import filedialog, messagebox, ttk
 
 import customtkinter as ctk
 import psutil
@@ -33,6 +33,45 @@ THEMES = {
 DEFAULT_THEME = "Midnight"
 # graph colors for the active theme, switched by _set_theme
 _GRAPH_STYLE = {"grid": "#2A3347", "text": "#8A94AC", "cpu": "#A78BFA", "ram": "#38BDF8"}
+
+SEC = "##"  # row marker ("##", "Section title") renders as a group header
+
+
+def sec(title):
+    return (SEC, title)
+
+
+def accent_color():
+    """The active theme's accent (selected segmented-button / button color)."""
+    try:
+        colors = ctk.ThemeManager.theme["CTkSegmentedButton"]["selected_color"]
+        return colors[1] if ctk.get_appearance_mode() == "Dark" else colors[0]
+    except Exception:
+        return "#8B7CF6"
+
+
+def hairline_color():
+    try:
+        colors = ctk.ThemeManager.theme["CTkFrame"]["border_color"]
+        return colors[1] if ctk.get_appearance_mode() == "Dark" else colors[0]
+    except Exception:
+        return "gray30"
+
+
+def muted_text_color():
+    return ("gray45", "gray62")
+
+
+def section_header(parent, text, columns=1):
+    """Accent-colored section title with a hairline underneath, spanning columns."""
+    row = parent.grid_size()[1]
+    h = ctk.CTkLabel(parent, text=str(text).upper(), anchor="w",
+                     font=ctk.CTkFont(size=11, weight="bold"),
+                     text_color=accent_color())
+    h.grid(row=row, column=0, columnspan=columns, sticky="ew", padx=14, pady=(10, 1))
+    line = ctk.CTkFrame(parent, height=1, fg_color=hairline_color())
+    line.grid(row=row + 1, column=0, columnspan=columns, sticky="ew", padx=14, pady=(0, 2))
+    return row + 2
 
 def set_dpi_awareness():
     """Per-monitor DPI awareness so the UI is crisp on high-DPI displays."""
@@ -131,12 +170,29 @@ SMBIOS_MEMORY_TYPES = {
 # Defensive data access helpers
 # ---------------------------------------------------------------------------
 
+_wmi_local = threading.local()
+
+
+def _wmi(namespace):
+    """One WMI connection per thread - creating one per query is the slow part."""
+    cache = getattr(_wmi_local, "cache", None)
+    if cache is None:
+        cache = _wmi_local.cache = {}
+    if namespace not in cache:
+        cache[namespace] = wmi.WMI(namespace=namespace)
+    return cache[namespace]
+
+
 def wmi_query(query, namespace=r"root\cimv2"):
     """Run a WQL query; return [] on any failure (WMI can be slow/broken)."""
     try:
-        return wmi.WMI(namespace=namespace).query(query)
+        return _wmi(namespace).query(query)
     except Exception:
-        return []
+        try:  # connection may have gone stale - rebuild once and retry
+            _wmi_local.cache.pop(namespace, None)
+            return _wmi(namespace).query(query)
+        except Exception:
+            return []
 
 
 def wmi_first(query, namespace=r"root\cimv2"):
@@ -193,18 +249,22 @@ def collect_cpu():
     arch = {0: "x86", 5: "ARM", 6: "Itanium", 9: "x64", 12: "ARM64"}.get(
         prop(cpu, "Architecture", None), prop(cpu, "Architecture"))
     rows += [
+        sec("Processor"),
         ("Name", prop(cpu, "Name")),
         ("Manufacturer", prop(cpu, "Manufacturer")),
         ("Socket", prop(cpu, "SocketDesignation")),
+        ("Architecture", arch),
+        ("Processor ID", prop(cpu, "ProcessorId")),
+        sec("Cores & threads"),
         ("Cores", prop(cpu, "NumberOfCores")),
         ("Logical processors", prop(cpu, "NumberOfLogicalProcessors")),
+        sec("Clocks & cache"),
         ("Base clock", mhz(prop(cpu, "MaxClockSpeed", None))),
         ("L2 cache", f"{prop(cpu, 'L2CacheSize', 0)} KB" if prop(cpu, "L2CacheSize", 0) != "-" else "-"),
         ("L3 cache", f"{int(prop(cpu, 'L3CacheSize', 0)) // 1024} MB" if prop(cpu, "L3CacheSize", 0) not in ("-", 0) else "-"),
+        sec("Capabilities"),
         ("Data width", f"{prop(cpu, 'DataWidth')}-bit"),
         ("Address width", f"{prop(cpu, 'AddressWidth')}-bit"),
-        ("Architecture", arch),
-        ("Processor ID", prop(cpu, "ProcessorId")),
         ("Virtualization", "Enabled" if prop(cpu, "VirtualizationFirmwareEnabled", False) else "Disabled/NA"),
     ]
     return rows
@@ -215,13 +275,15 @@ def collect_mainboard():
     bios = wmi_first("SELECT * FROM Win32_BIOS")
     release = prop(bios, "ReleaseDate", "")
     return [
+        sec("Board"),
         ("Manufacturer", prop(board, "Manufacturer")),
         ("Model", prop(board, "Product")),
         ("Version", prop(board, "Version")),
         ("Serial number", prop(board, "SerialNumber")),
-        ("BIOS vendor", prop(bios, "Manufacturer")),
-        ("BIOS version", prop(bios, "SMBIOSBIOSVersion")),
-        ("BIOS release date", f"{release[:4]}-{release[4:6]}-{release[6:8]}" if len(release) >= 8 else release or "-"),
+        sec("BIOS"),
+        ("Vendor", prop(bios, "Manufacturer")),
+        ("Version", prop(bios, "SMBIOSBIOSVersion")),
+        ("Release date", f"{release[:4]}-{release[4:6]}-{release[6:8]}" if len(release) >= 8 else release or "-"),
     ]
 
 
@@ -230,11 +292,13 @@ def collect_memory():
     os_ = wmi_first("SELECT * FROM Win32_OperatingSystem")
     sticks = wmi_query("SELECT * FROM Win32_PhysicalMemory")
     return [
+        sec("Memory"),
         ("Total physical memory", gb(prop(cs, "TotalPhysicalMemory", 0))),
         ("Memory sticks", len(sticks)),
+        sec("Operating system"),
         ("OS", prop(os_, "Caption")),
-        ("OS version", prop(os_, "Version")),
-        ("OS architecture", prop(os_, "OSArchitecture")),
+        ("Version", prop(os_, "Version")),
+        ("Architecture", prop(os_, "OSArchitecture")),
     ]
 
 
@@ -256,11 +320,13 @@ def _collect_spd():
         if i < len(mem_devices):
             mtype = SMBIOS_MEMORY_TYPES.get(prop(mem_devices[i], "MemoryType", 0), "-")
         result.append([
+            sec("Module"),
             ("Slot", prop(m, "BankLabel") or prop(m, "DeviceLocator")),
             ("Type", mtype),
             ("Capacity", gb(prop(m, "Capacity", 0))),
             ("Speed", mhz(prop(m, "Speed", None))),
             ("Configured speed", mhz(prop(m, "ConfiguredClockSpeed", None))),
+            sec("Identification"),
             ("Manufacturer", prop(m, "Manufacturer")),
             ("Part number", prop(m, "PartNumber")),
             ("Serial number", prop(m, "SerialNumber")),
@@ -281,10 +347,12 @@ def _collect_graphics():
         if not prop(g, "Name", ""):
             continue
         gpus.append([
+            sec("Adapter"),
             ("Name", prop(g, "Name")),
             ("Video processor", prop(g, "VideoProcessor")),
-            ("Adapter RAM", gb(prop(g, "AdapterRAM", 0))),
+            ("Video memory", gb(prop(g, "AdapterRAM", 0))),
             ("Driver version", prop(g, "DriverVersion")),
+            sec("Display"),
             ("Resolution", f"{prop(g, 'CurrentHorizontalResolution')} x {prop(g, 'CurrentVerticalResolution')}"),
             ("Refresh rate", f"{prop(g, 'CurrentRefreshRate')} Hz"),
             ("Video mode", prop(g, "VideoModeDescription")),
@@ -299,12 +367,14 @@ def collect_storage():
         if not prop(d, "Model", ""):
             continue
         disks.append([
+            sec("Device"),
             ("Model", prop(d, "Model")),
             ("Interface", prop(d, "InterfaceType")),
             ("Size", gb(prop(d, "Size", 0))),
             ("Partitions", prop(d, "Partitions", "-")),
             ("Serial", prop(d, "SerialNumber")),
-            ("Health", prop(d, "Status", "-")),
+            sec("Health"),
+            ("Status", prop(d, "Status", "-")),
             ("Predicted failure", "YES - back up data!" if prop(d, "PredictedFailure", False) else "no"),
         ])
     parts = []
@@ -312,6 +382,7 @@ def collect_storage():
         if prop(ld, "DriveType", 0) != 3:  # fixed local disks only
             continue
         parts.append([
+            sec("Volume"),
             ("Drive", prop(ld, "DeviceID", "-")),
             ("File system", prop(ld, "FileSystem", "-")),
             ("Total", gb(prop(ld, "Size", 0))),
@@ -351,13 +422,15 @@ def collect_network():
         except (TypeError, ValueError):
             spd = 0
         adapters.append([
-            ("Adapter", desc),
+            sec("Adapter"),
+            ("Name", desc),
             ("MAC address", prop(c, "MACAddress")),
+            ("Link speed", f"{spd / 1_000_000:.0f} Mbit/s" if isinstance(spd, (int, float)) and spd else "-"),
+            ("DHCP", "yes" if prop(c, "DHCPEnabled", False) else "no"),
+            sec("IP configuration"),
             ("IPv4", ", ".join(ips) if ips else "-"),
             ("Gateway", ", ".join(gw) if gw else "-"),
             ("DNS", ", ".join(dns) if dns else "-"),
-            ("Link speed", f"{spd / 1_000_000:.0f} Mbit/s" if isinstance(spd, (int, float)) and spd else "-"),
-            ("DHCP", "yes" if prop(c, "DHCPEnabled", False) else "no"),
         ])
     return adapters
 
@@ -373,14 +446,17 @@ def collect_system():
         return f"{s[:4]}-{s[4:6]}-{s[6:8]} {s[8:10]}:{s[10:12]}" if len(s) >= 12 else (s or "-")
 
     return [
+        sec("Operating system"),
         ("OS", prop(os_, "Caption")),
         ("Version / build", f"{prop(os_, 'Version')} ({prop(os_, 'BuildNumber')})"),
         ("Architecture", prop(os_, "OSArchitecture")),
         ("Installed", fmt_wmi_date(install)),
         ("Last boot", fmt_wmi_date(boot)),
+        sec("Computer"),
         ("Computer name", prop(cs, "Name")),
         ("Domain / workgroup", prop(cs, "Domain")),
         ("Logged-on user", prop(cs, "UserName")),
+        sec("Memory"),
         ("Total visible memory", gb(int(prop(os_, "TotalVisibleMemorySize", 0)) * 1024) if prop(os_, "TotalVisibleMemorySize", 0) not in ("-", 0) else "-"),
         ("Page file", f"{prop(pf, 'CurrentUsage', '-')} MB used of {prop(pf, 'AllocatedBaseSize', '-')} MB" if pf else "-"),
     ]
@@ -565,9 +641,10 @@ class StatTab(ctk.CTkFrame):
     Columns collapse from 2 to 1 when the tab gets narrow (< 820 px).
     """
 
-    def __init__(self, master, rows, columns=2):
+    def __init__(self, master, rows, columns=2, title=None):
         super().__init__(master, fg_color="transparent")
         self._rows = rows
+        self._title = title
         self._max_columns = columns
         self._built_columns = None
         self.scroll = ctk.CTkScrollableFrame(self, fg_color="transparent")
@@ -601,34 +678,44 @@ class StatTab(ctk.CTkFrame):
     def _build(self, columns):
         for w in self.content.winfo_children():
             w.destroy()
-        col_frames = []
         for i in range(columns):
-            f = ctk.CTkFrame(self.content, corner_radius=10, border_width=1)
-            f.grid(row=0, column=i, sticky="nsew", padx=6, pady=6)
             self.content.grid_columnconfigure(i, weight=1)
-            col_frames.append(f)
-        per_col = max(1, (len(self._rows) + columns - 1) // columns)
-        for idx, (label, value) in enumerate(self._rows):
-            col = min(idx // per_col, columns - 1)
-            row = idx % per_col
-            frame = col_frames[col]
-            lbl = ctk.CTkLabel(frame, text=str(label), anchor="w",
-                               font=ctk.CTkFont(size=12, weight="bold"),
-                               text_color=("gray35", "gray65"))
-            lbl.grid(row=row * 2, column=0, sticky="ew", padx=14, pady=(10, 1))
-            val = ctk.CTkLabel(frame, text=str(value), anchor="w",
-                               font=ctk.CTkFont(size=13), wraplength=300)
-            val.grid(row=row * 2 + 1, column=0, sticky="ew", padx=14, pady=(0, 2))
-            frame.grid_columnconfigure(0, weight=1)
-            # wrap text to the actual panel width so nothing clips at any size
+        r = 0
+        if self._title:
+            r = section_header(self.content, self._title, columns)
+        col = 0
+        for label, value in self._rows:
+            if label == SEC:
+                if col:
+                    r += 1
+                    col = 0
+                r = section_header(self.content, value, columns)
+                continue
+            cell = ctk.CTkFrame(self.content, fg_color="transparent")
+            cell.grid(row=r, column=col, sticky="ew", padx=6, pady=1)
+            cell.grid_columnconfigure(1, weight=1)
+            ctk.CTkLabel(cell, text=str(label), anchor="w",
+                         font=ctk.CTkFont(size=12),
+                         text_color=muted_text_color()).grid(
+                row=0, column=0, sticky="w", padx=(10, 8), pady=2)
+            val = ctk.CTkLabel(cell, text=str(value), anchor="w",
+                               font=ctk.CTkFont(size=12), wraplength=300)
+            val.grid(row=0, column=1, sticky="ew", padx=(0, 10), pady=2)
+            # wrap text to the actual cell width so nothing clips at any size
             # (guarded: only configure when the width actually changed, else
             # the <Configure> -> configure -> <Configure> cycle never settles)
-            def _wrap(e, v=val, f=frame):
-                w = max(120, f.winfo_width() - 30)
+            def _wrap(e, v=val, f=cell):
+                w = max(100, f.winfo_width() - 150)
                 if getattr(v, "_wrap_w", -1) != w:
                     v._wrap_w = w
                     v.configure(wraplength=w)
-            frame.bind("<Configure>", _wrap)
+            cell.bind("<Configure>", _wrap)
+            col += 1
+            if col >= columns:
+                col = 0
+                r += 1
+        if col:
+            r += 1
         self._built_columns = columns
 
 
@@ -693,19 +780,19 @@ class SensorsTab(ctk.CTkFrame):
             ("Page file", self.pagefile_var),
             ("Processes", self.procs_var),
         ]
-        for i, (label, var) in enumerate(rows):
+        section_header(p, "Overview")
+        for i, (label, var) in enumerate(rows, 1):
             ctk.CTkLabel(p, text=label, anchor="w",
-                         font=ctk.CTkFont(size=13, weight="bold")).grid(
-                row=i, column=0, sticky="w", padx=12, pady=4)
-            ctk.CTkLabel(p, textvariable=var, anchor="w",
-                         font=ctk.CTkFont(size=13)).grid(
-                row=i, column=1, sticky="ew", padx=12, pady=4)
+                         font=ctk.CTkFont(size=12),
+                         text_color=muted_text_color()).grid(
+                row=i, column=0, sticky="w", padx=12, pady=3)
+            ctk.CTkLabel(p, textvariable=var, anchor="e",
+                         font=ctk.CTkFont(size=12, weight="bold")).grid(
+                row=i, column=1, sticky="ew", padx=12, pady=3)
 
     def _build_cores(self):
         p = self._panel(1, 0)
-        ctk.CTkLabel(p, text="Per-core load", anchor="w",
-                     font=ctk.CTkFont(size=14, weight="bold")).grid(
-            row=0, column=0, sticky="w", padx=12, pady=(8, 4))
+        section_header(p, "Per-core load")
         n = psutil.cpu_count(logical=True) or 0
         self.core_bars = []
         self.core_vars = []
@@ -716,8 +803,8 @@ class SensorsTab(ctk.CTkFrame):
             bar.set(0)
             lbl = ctk.CTkLabel(p, textvariable=var, anchor="w",
                                font=ctk.CTkFont(size=11))
-            bar.grid(row=i + 1, column=0, sticky="ew", padx=12, pady=2)
-            lbl.grid(row=i + 1, column=1, sticky="w", padx=8)
+            bar.grid(row=i + 2, column=0, sticky="ew", padx=12, pady=2)
+            lbl.grid(row=i + 2, column=1, sticky="w", padx=8)
             self.core_bars.append(bar)
             self.core_vars.append(var)
 
@@ -727,7 +814,8 @@ class SensorsTab(ctk.CTkFrame):
         self.grid_rowconfigure(1, weight=1)
         ctk.CTkLabel(p, text="History (last 60 s)   "
                             "— CPU load   — Memory usage", anchor="w",
-                     font=ctk.CTkFont(size=13, weight="bold")).pack(
+                     font=ctk.CTkFont(size=11, weight="bold"),
+                     text_color=accent_color()).pack(
             anchor="w", padx=12, pady=(8, 0))
         self.graph_canvas = tk.Canvas(p, height=150,
                                       bg=THEMES[DEFAULT_THEME][2],
@@ -932,16 +1020,25 @@ class BenchmarkTab(ctk.CTkFrame):
         self.mem_var = tk.StringVar(value="-")
         self.disk_var = tk.StringVar(value="-")
         self.status_var = tk.StringVar(value="")
+        results = ctk.CTkFrame(panel, fg_color="transparent")
+        results.pack(anchor="w", fill="x", padx=10, pady=(4, 10))
+        r = section_header(results, "Results")
         for label, var in (("CPU single-thread", self.single_var),
                            ("CPU multi-thread", self.multi_var),
                            ("Memory bandwidth", self.mem_var),
                            ("Disk sequential read", self.disk_var),
                            ("Status", self.status_var)):
-            ctk.CTkLabel(panel, text=label, anchor="w",
-                         font=ctk.CTkFont(size=13, weight="bold")).pack(
-                anchor="w", padx=16, pady=(8, 0))
-            ctk.CTkLabel(panel, textvariable=var, anchor="w",
-                         font=ctk.CTkFont(size=14)).pack(anchor="w", padx=16, pady=(0, 4))
+            row = ctk.CTkFrame(results, fg_color="transparent")
+            row.grid(row=r, column=0, sticky="ew", padx=6)
+            row.grid_columnconfigure(1, weight=1)
+            ctk.CTkLabel(row, text=label, anchor="w",
+                         font=ctk.CTkFont(size=12),
+                         text_color=muted_text_color()).grid(
+                row=0, column=0, sticky="w", padx=(10, 8), pady=2)
+            ctk.CTkLabel(row, textvariable=var, anchor="e",
+                         font=ctk.CTkFont(size=12, weight="bold")).grid(
+                row=0, column=1, sticky="ew", padx=(0, 10), pady=2)
+            r += 1
         self._result = None
 
     def _start(self):
@@ -989,29 +1086,55 @@ class ProcessesTab(ctk.CTkFrame):
                                       command=self._toggle_sort)
         self.sort_btn.pack(side="left", padx=8)
         self._sort_by = "cpu"
-        self.list_frame = ctk.CTkScrollableFrame(self, corner_radius=8)
-        self.list_frame.pack(fill="both", expand=True, padx=6, pady=6)
-        slick_scrollbar(self.list_frame)
-        self.after_idle(lambda: inner_grid_weight(self.list_frame, 1, "column"))
-        header = ["PID", "Process", "CPU %", "RAM"]
-        for c, h in enumerate(header):
-            ctk.CTkLabel(self.list_frame, text=h, anchor="w",
-                         font=ctk.CTkFont(size=12, weight="bold")).grid(
-                row=0, column=c, sticky="ew", padx=8, pady=(4, 4))
-        self.rows = []
-        for i in range(self.TOP_N):
-            cells = [ctk.CTkLabel(self.list_frame, text="-", anchor="w",
-                                  font=ctk.CTkFont(size=12))
-                     for _ in header]
-            for c, cell in enumerate(cells):
-                cell.grid(row=i + 1, column=c, sticky="ew", padx=8, pady=1)
-            self.rows.append(cells)
+        container = ctk.CTkFrame(self, corner_radius=8)
+        container.pack(fill="both", expand=True, padx=6, pady=6)
+        self.tree = ttk.Treeview(container, columns=("pid", "name", "cpu", "ram"),
+                                 show="headings", selectmode="none")
+        cols = (("pid", "PID", "e", 70), ("name", "Process", "w", 260),
+                ("cpu", "CPU %", "e", 80), ("ram", "RAM", "e", 100))
+        for col, text, anchor, width in cols:
+            self.tree.heading(col, text=text,
+                              command=lambda c=col: self._sort_col(c))
+            self.tree.column(col, anchor=anchor, width=width,
+                             stretch=(col == "name"))
+        sb = ttk.Scrollbar(container, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self._style_tree()
         self._primed = False  # primed inside the first background worker run
 
-    def _toggle_sort(self):
-        self._sort_by = "ram" if self._sort_by == "cpu" else "cpu"
+    def _style_tree(self):
+        style = ttk.Style(self)
+        try:
+            style.theme_use("default")
+        except Exception:
+            pass
+        dark = ctk.get_appearance_mode() == "Dark"
+        frame_bg = ctk.ThemeManager.theme["CTkFrame"]["fg_color"]
+        bg = frame_bg[1] if dark else frame_bg[0]
+        border = hairline_color()
+        text = ctk.ThemeManager.theme["CTkLabel"]["text_color"]
+        fg = text[1] if dark else text[0]
+        style.configure("Treeview", background=bg, foreground=fg,
+                        fieldbackground=bg, borderwidth=0, rowheight=24,
+                        font=("Segoe UI", 11))
+        style.configure("Treeview.Heading", background=bg, foreground=fg,
+                        borderwidth=0, font=("Segoe UI", 11, "bold"))
+        style.map("Treeview", background=[("selected", accent_color())],
+                  foreground=[("selected", "#FFFFFF")])
+        style.map("Treeview.Heading", background=[("active", border)])
+        stripe = "#262B36" if dark else "#EEF1F5"
+        self.tree.tag_configure("odd", background=stripe)
+
+    def _sort_col(self, col):
+        order = {"pid": "pid", "name": "name", "cpu": "cpu", "ram": "ram"}
+        self._sort_by = order[col]
         self.sort_btn.configure(text=f"Sort: {self._sort_by.upper()}")
         self._refresh()
+
+    def _toggle_sort(self):
+        self._sort_col("ram" if self._sort_by == "cpu" else "cpu")
 
     def _refresh(self):
         self._pending = True
@@ -1064,16 +1187,17 @@ class ProcessesTab(ctk.CTkFrame):
         self._worker_running = False
 
     def _apply(self, shown):
-        for cells, item in zip(self.rows, shown + [None] * (self.TOP_N - len(shown))):
-            if item is None:
-                for c in cells:
-                    c.configure(text="-")
-                continue
+        sort_by = self._sort_by
+        if sort_by in ("name", "pid"):
+            shown = sorted(shown, key=lambda t: (t[3] if sort_by == "name" else t[2]),
+                           reverse=False)
+        self.tree.delete(*self.tree.get_children())
+        for i, item in enumerate(shown[: self.TOP_N]):
             cpu, mem, pid, name = item
-            cells[0].configure(text=str(pid))
-            cells[1].configure(text=name[:40])
-            cells[2].configure(text=f"{cpu:.1f}")
-            cells[3].configure(text=f"{mem / (1024 ** 2):.0f} MB")
+            self.tree.insert("", "end", iid=str(pid),
+                             values=(str(pid), name[:60], f"{cpu:.1f}",
+                                     f"{mem / (1024 ** 2):.0f} MB"),
+                             tags=("odd",) if i % 2 else ())
 
 
 class NetworkTab(ctk.CTkFrame):
@@ -1097,22 +1221,21 @@ class NetworkTab(ctk.CTkFrame):
         self._adapters = adapters
         # pack(fill="x") is the reliable way to make panels span full width
         # inside a CTkScrollableFrame at any window size
-        for rows in adapters:
-            StatTab(self.scroll, rows, columns=2).pack(fill="x", padx=6, pady=6)
+        for i, rows in enumerate(adapters, 1):
+            name = next((v for k, v in rows if k == "Name"), "")
+            StatTab(self.scroll, rows, columns=2,
+                    title=f"Adapter {i} - {name}").pack(fill="x", padx=6, pady=6)
         rate = ctk.CTkFrame(self.scroll, corner_radius=10, border_width=1)
         rate.pack(fill="both", expand=True, padx=6, pady=6)  # absorbs leftover space
-        ctk.CTkLabel(rate, text="Live throughput", anchor="w",
-                     font=ctk.CTkFont(size=13, weight="bold")).grid(
-            row=0, column=0, sticky="w", padx=12, pady=(8, 0))
+        rate.grid_columnconfigure(0, weight=1)
+        r = section_header(rate, "Live throughput")
         ctk.CTkLabel(rate, textvariable=self.rate_var, anchor="w",
-                     font=ctk.CTkFont(size=13)).grid(
-            row=1, column=0, sticky="w", padx=12, pady=(0, 8))
-        ctk.CTkLabel(rate, text="Per adapter:", anchor="w",
-                     font=ctk.CTkFont(size=13, weight="bold")).grid(
-            row=2, column=0, sticky="w", padx=12, pady=(8, 0))
+                     font=ctk.CTkFont(size=14, weight="bold")).grid(
+            row=r, column=0, sticky="ew", padx=14, pady=(2, 8))
+        r = section_header(rate, "Per adapter")
         ctk.CTkLabel(rate, textvariable=self.per_nic_var, anchor="w", justify="left",
                      font=ctk.CTkFont(size=12)).grid(
-            row=3, column=0, sticky="ew", padx=12, pady=(0, 8))
+            row=r, column=0, sticky="ew", padx=14, pady=(2, 10))
         if not adapters:
             ctk.CTkLabel(self.scroll, text="No active network adapters detected.").grid(
                 row=0, column=0, padx=16, pady=16)
@@ -1315,7 +1438,9 @@ class PCStatsApp(ctk.CTk):
             w.destroy()
         if data["spd"]:
             for i, stick in enumerate(data["spd"]):
-                StatTab(spd_tab, stick, columns=2).grid(
+                slot = next((v for k, v in stick if k == "Slot"), "")
+                StatTab(spd_tab, stick, columns=2,
+                        title=f"DIMM {i} - {slot}").grid(
                     row=i, column=0, sticky="nsew", padx=6, pady=6)
                 spd_tab.grid_rowconfigure(i, weight=1)
             spd_tab.grid_columnconfigure(0, weight=1)
@@ -1327,7 +1452,9 @@ class PCStatsApp(ctk.CTk):
             w.destroy()
         if data["graphics"]:
             for i, gpu in enumerate(data["graphics"]):
-                StatTab(gfx_tab, gpu, columns=2).grid(
+                name = next((v for k, v in gpu if k == "Name"), "")
+                StatTab(gfx_tab, gpu, columns=2,
+                        title=f"GPU {i} - {name}").grid(
                     row=i, column=0, sticky="nsew", padx=6, pady=6)
                 gfx_tab.grid_rowconfigure(i, weight=1)
             gfx_tab.grid_columnconfigure(0, weight=1)
@@ -1339,18 +1466,21 @@ class PCStatsApp(ctk.CTk):
             w.destroy()
         if data.get("storage_disks"):
             for i, disk in enumerate(data["storage_disks"]):
-                StatTab(sto_tab, disk, columns=2).grid(
+                model = next((v for k, v in disk if k == "Model"), "")
+                StatTab(sto_tab, disk, columns=2,
+                        title=f"Disk {i} - {model}").grid(
                     row=i, column=0, sticky="nsew", padx=6, pady=6)
                 sto_tab.grid_rowconfigure(i, weight=1)
             base_row = len(data["storage_disks"])
             if data.get("storage_parts"):
-                ctk.CTkLabel(sto_tab, text="Partitions", anchor="w",
-                             font=ctk.CTkFont(size=14, weight="bold")).grid(
-                    row=base_row, column=0, sticky="w", padx=12, pady=(8, 0))
+                r = base_row
                 for j, part in enumerate(data["storage_parts"]):
-                    StatTab(sto_tab, part, columns=2).grid(
-                        row=base_row + 1 + j, column=0, sticky="nsew", padx=6, pady=6)
-                    sto_tab.grid_rowconfigure(base_row + 1 + j, weight=1)
+                    drive = next((v for k, v in part if k == "Drive"), "")
+                    StatTab(sto_tab, part, columns=2,
+                            title=f"Volume {drive}").grid(
+                        row=r, column=0, sticky="nsew", padx=6, pady=6)
+                    sto_tab.grid_rowconfigure(r, weight=1)
+                    r += 1
             sto_tab.grid_columnconfigure(0, weight=1)
         else:
             ctk.CTkLabel(sto_tab, text="No storage devices detected.").pack(padx=16, pady=16)
@@ -1505,40 +1635,43 @@ def build_report_text(data, sensors):
         f"Generated: {datetime.datetime.now().isoformat(timespec='seconds')}",
         "",
     ]
+    def emit_rows(rows, indent="  "):
+        for k, v in rows:
+            if k == SEC:
+                lines.append(f"{indent}-- {v} --")
+            else:
+                lines.append(f"{indent}{k}: {v}")
+
     for tab, key in (("CPU", "cpu"), ("MAINBOARD", "mainboard"), ("MEMORY", "memory")):
         lines.append(f"== {tab} ==")
-        for k, v in data.get(key, []):
-            lines.append(f"  {k}: {v}")
+        emit_rows(data.get(key, []))
         lines.append("")
     lines.append("== SPD (memory modules) ==")
     for i, stick in enumerate(data.get("spd", []), 1):
         lines.append(f"  DIMM {i}:")
-        for k, v in stick:
-            lines.append(f"    {k}: {v}")
+        emit_rows(stick, "    ")
     lines.append("")
     lines.append("== GRAPHICS ==")
     for i, gpu in enumerate(data.get("graphics", []), 1):
         lines.append(f"  GPU {i}:")
-        for k, v in gpu:
-            lines.append(f"    {k}: {v}")
+        emit_rows(gpu, "    ")
     lines.append("")
     lines.append("== STORAGE ==")
     for i, disk in enumerate(data.get("storage_disks", []), 1):
         lines.append(f"  Disk {i}:")
-        for k, v in disk:
-            lines.append(f"    {k}: {v}")
+        emit_rows(disk, "    ")
     for part in data.get("storage_parts", []):
-        lines.append("  Partition " + ", ".join(f"{k}={v}" for k, v in part))
+        drive = next((v for k, v in part if k == "Drive"), "")
+        lines.append(f"  Volume {drive}:")
+        emit_rows(part, "    ")
     lines.append("")
     lines.append("== NETWORK ==")
     for i, adapter in enumerate(data.get("network", []), 1):
         lines.append(f"  Adapter {i}:")
-        for k, v in adapter:
-            lines.append(f"    {k}: {v}")
+        emit_rows(adapter, "    ")
     lines.append("")
     lines.append("== SYSTEM ==")
-    for k, v in data.get("system", []):
-        lines.append(f"  {k}: {v}")
+    emit_rows(data.get("system", []))
     lines.append("")
     lines.append("== SENSORS (snapshot) ==")
     for k, v in sensors.items():
@@ -1555,9 +1688,13 @@ def build_report_html(data, sensors):
         return html.escape(str(v))
 
     def table(rows):
-        body = "".join(
-            f"<tr><th>{esc(k)}</th><td>{esc(v)}</td></tr>" for k, v in rows)
-        return f"<table>{body}</table>"
+        parts = []
+        for k, v in rows:
+            if k == SEC:
+                parts.append(f"<tr><th colspan='2' class='sec'>{esc(v)}</th></tr>")
+            else:
+                parts.append(f"<tr><th>{esc(k)}</th><td>{esc(v)}</td></tr>")
+        return f"<table>{''.join(parts)}</table>"
 
     parts = [
         "<!DOCTYPE html><html><head><meta charset='utf-8'>",
@@ -1566,7 +1703,9 @@ def build_report_html(data, sensors):
         "max-width:860px;margin:24px auto;padding:0 16px}"
         "h1{color:#8b7cf6}h2{color:#8b7cf6;border-bottom:1px solid #333;margin-top:28px}"
         "table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:6px 10px;"
-        "border-bottom:1px solid #262a35}th{color:#9aa0ae;width:220px}</style>",
+        "border-bottom:1px solid #262a35}th{color:#9aa0ae;width:220px}"
+        "th.sec{color:#8b7cf6;font-size:12px;letter-spacing:1px;text-transform:uppercase;"
+        "border-bottom:1px solid #8b7cf6;padding-top:14px}</style>",
         "</head><body>",
         f"<h1>{esc(APP_TITLE)} v{esc(APP_VERSION)} - hardware report</h1>",
         f"<p>Generated: {esc(datetime.datetime.now().isoformat(timespec='seconds'))}</p>",
