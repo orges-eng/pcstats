@@ -544,12 +544,14 @@ def slick_scrollbar(scroll):
         except Exception:
             pass
 
-    canvas.bind("<Configure>", _check)
-    scroll.bind("<Configure>", _check)
+    # add="+": a plain bind() would replace customtkinter's own <Configure>
+    # handlers (canvas width-fit, scrollregion update) and break stretching
+    canvas.bind("<Configure>", _check, add="+")
+    scroll.bind("<Configure>", _check, add="+")
     inner = content_frame(scroll)
     try:
         if inner.winfo_exists():
-            inner.bind("<Configure>", _check)
+            inner.bind("<Configure>", _check, add="+")
     except Exception:
         pass
     scroll.after(200, _check)
@@ -618,6 +620,15 @@ class StatTab(ctk.CTkFrame):
                                font=ctk.CTkFont(size=13), wraplength=300)
             val.grid(row=row * 2 + 1, column=0, sticky="ew", padx=14, pady=(0, 2))
             frame.grid_columnconfigure(0, weight=1)
+            # wrap text to the actual panel width so nothing clips at any size
+            # (guarded: only configure when the width actually changed, else
+            # the <Configure> -> configure -> <Configure> cycle never settles)
+            def _wrap(e, v=val, f=frame):
+                w = max(120, f.winfo_width() - 30)
+                if getattr(v, "_wrap_w", -1) != w:
+                    v._wrap_w = w
+                    v.configure(wraplength=w)
+            frame.bind("<Configure>", _wrap)
         self._built_columns = columns
 
 
@@ -1080,17 +1091,16 @@ class NetworkTab(ctk.CTkFrame):
         self._adapters = []
 
     def populate(self, adapters):
-        for w in self.scroll.winfo_children():
+        cf = content_frame(self.scroll)
+        for w in cf.winfo_children():
             w.destroy()
         self._adapters = adapters
-        for i, rows in enumerate(adapters):
-            StatTab(self.scroll, rows, columns=2).grid(
-                row=i, column=0, sticky="nsew", padx=6, pady=6)
-            inner_grid_weight(self.scroll, i, "row")
-        inner_grid_weight(self.scroll, 0, "column")
+        # pack(fill="x") is the reliable way to make panels span full width
+        # inside a CTkScrollableFrame at any window size
+        for rows in adapters:
+            StatTab(self.scroll, rows, columns=2).pack(fill="x", padx=6, pady=6)
         rate = ctk.CTkFrame(self.scroll, corner_radius=10, border_width=1)
-        rate.grid(row=len(adapters), column=0, sticky="nsew", padx=6, pady=6)
-        inner_grid_weight(self.scroll, len(adapters), "row")
+        rate.pack(fill="both", expand=True, padx=6, pady=6)  # absorbs leftover space
         ctk.CTkLabel(rate, text="Live throughput", anchor="w",
                      font=ctk.CTkFont(size=13, weight="bold")).grid(
             row=0, column=0, sticky="w", padx=12, pady=(8, 0))
@@ -1177,13 +1187,12 @@ class PCStatsApp(ctk.CTk):
         self.tabs.pack(fill="both", expand=True, padx=16, pady=(0, 6))
         for name in self.TAB_NAMES:
             self.tabs.add(name)
-        try:  # larger, clearer tab bar
-            seg = self.tabs._segmented_button
-            seg.configure(height=44)
-            for b in seg._buttons_dict.values():
-                b.configure(font=ctk.CTkFont(size=14, weight="bold"), height=36)
-        except Exception:
-            pass
+        self._tab_mode = None
+        self._fit_tabs(980)  # initial size
+        # never call configure() from inside a <Configure> handler (deadlocks
+        # in CTk's canvas redraw) - just record the width, _tick applies it
+        self._pending_width = None
+        self.bind("<Configure>", lambda e: setattr(self, "_pending_width", e.width))
 
         self.status_var = tk.StringVar(value="")
         status = ctk.CTkFrame(self, fg_color="transparent")
@@ -1215,6 +1224,25 @@ class PCStatsApp(ctk.CTk):
         self.bind("<Control-r>", lambda e: self._refresh())
         self.bind("<F5>", lambda e: self._refresh())
         self._tick()
+
+    def _fit_tabs(self, width):
+        """Shrink the tab bar on narrow windows so no tab label gets cut off."""
+        mode = "small" if width < 900 else "big"
+        if mode == self._tab_mode:
+            return
+        self._tab_mode = mode
+        try:
+            seg = self.tabs._segmented_button
+            if mode == "small":
+                seg.configure(height=32)
+                for b in seg._buttons_dict.values():
+                    b.configure(font=ctk.CTkFont(size=11, weight="bold"), height=26)
+            else:
+                seg.configure(height=44)
+                for b in seg._buttons_dict.values():
+                    b.configure(font=ctk.CTkFont(size=14, weight="bold"), height=36)
+        except Exception:
+            pass
 
     def _on_close(self):
         self._config["geometry"] = self.geometry()
@@ -1404,6 +1432,9 @@ class PCStatsApp(ctk.CTk):
             messagebox.showerror("Export failed", str(e))
 
     def _tick(self):
+        if getattr(self, "_pending_width", None):
+            self._fit_tabs(self._pending_width)
+            self._pending_width = None
         if self._pending_static is not None:
             data, self._pending_static = self._pending_static, None
             try:
