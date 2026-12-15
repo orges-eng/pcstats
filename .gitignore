@@ -1,0 +1,9 @@
+dist/
+build/
+__pycache__/
+*.pyc
+*.log
+*.spec
+config.json
+pcstats-selftest.txt
+verify-report.txt
